@@ -52,6 +52,42 @@ pip install maturin
 RUSTFLAGS="-C target-cpu=native" maturin develop --release --features python
 ```
 
+## Quick start: `seismic.build`
+
+`seismic.build` builds an index from in-memory data or a file, and `Index.search` takes one query
+or a batch and returns NumPy arrays. kANNolo and tachiom follow the same conventions, also when
+used through the `tuskanny` package.
+
+```python
+import seismic
+
+# In memory: a scipy.sparse matrix, a (components, values, offsets) tuple, or {token: weight} dicts.
+index = seismic.build(documents, n_postings=3500)
+# From a file: .bin (integer components) or .jsonl / .json / .tar.gz (token strings).
+index = seismic.build("documents.jsonl")
+
+distances, ids = index.search(queries, k=10, query_cut=10, heap_factor=0.7)
+# One query: a (components, values) pair or a {token: weight} dict -> arrays of shape (k,).
+# A batch -> arrays of shape (n_queries, k). ids are positions in the input, padded with -1.
+doc_ids = index.doc_ids[ids]           # the input's document ids, when it has them
+
+index.save("my.index")
+index = seismic.load("my.index")
+# A file written by the save method of one of the classes below names no class: pass it.
+index = seismic.load("old.index.seismic", cls=seismic.SeismicIndex)
+```
+
+| `build` option | Meaning |
+|---|---|
+| `components` | `"auto"` (default), `"u16"` or `"u32"`: the type of the component ids |
+| `encoder` | `"f16"` (default) or `"dotpacking8"` |
+| `knn` | neighbors per document in a kNN graph (SeismicWave), searched with `n_knn=` |
+| `doc_ids` | names of in-memory documents (default: their positions) |
+| `n_postings`, `summary_energy`, ... | the index configuration, as in the classes below |
+
+`index.native` is the wrapped instance of one of the classes below. These classes keep their own
+APIs.
+
 ## Usage Example in Python
 
 We can first import the required packages. 

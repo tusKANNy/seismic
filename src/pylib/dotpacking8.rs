@@ -33,11 +33,87 @@ type DotPacking8Dataset = DotPacking8U16ScalarU8Dataset;
 /// the same search operations as `SeismicIndex`.
 #[pyclass(name = "SeismicIndexDotPacking8")]
 pub struct SeismicIndexDotPacking8 {
-    index: Index<DotPacking8Dataset>,
+    index: std::sync::Arc<Index<DotPacking8Dataset>>,
+}
+
+impl SeismicIndexDotPacking8 {
+    /// The index as a shared `Arc`, so that tuskanny can compose it with kANNolo rescoring stages
+    /// without copying it.
+    pub fn shared_index(&self) -> std::sync::Arc<Index<DotPacking8Dataset>> {
+        std::sync::Arc::clone(&self.index)
+    }
+
+    /// The class name `seismic.load` dispatches on.
+    pub(crate) const CLASS: &'static str = "SeismicIndexDotPacking8";
+
+    pub(crate) fn from_index(index: Index<DotPacking8Dataset>) -> Self {
+        Self {
+            index: std::sync::Arc::new(index),
+        }
+    }
 }
 
 #[pymethods]
 impl SeismicIndexDotPacking8 {
+    /// Backend of `seismic.Index.search`: a batch of queries given by component id, in CSR
+    /// form. Returns `(distances, ids)`, each flattened to `n_queries * k`.
+    #[pyo3(signature = (components, values, offsets, k, query_cut, heap_factor, n_knn, first_sorted, num_threads))]
+    #[allow(clippy::too_many_arguments)]
+    fn _search_csr(
+        &self,
+        py: Python<'_>,
+        components: numpy::PyReadonlyArray1<'_, u32>,
+        values: numpy::PyReadonlyArray1<'_, f32>,
+        offsets: numpy::PyReadonlyArray1<'_, i64>,
+        k: usize,
+        query_cut: usize,
+        heap_factor: f32,
+        n_knn: usize,
+        first_sorted: bool,
+        num_threads: usize,
+    ) -> PyResult<super::unified::SearchOutput> {
+        let params = crate::SearchParams {
+            query_cut,
+            heap_factor,
+            n_knn,
+            first_sorted,
+        };
+        super::unified::search_csr(
+            py,
+            &*self.index,
+            components,
+            values,
+            offsets,
+            k,
+            params,
+            num_threads,
+        )
+    }
+
+    /// Backend of `seismic.Index.save`: writes a header naming the class, then the index.
+    /// `seismic.load` reads the file back.
+    fn _save(&self, py: Python<'_>, path: &str) -> PyResult<()> {
+        py.detach(|| super::unified::save(path, Self::CLASS, &*self.index))
+    }
+
+    /// The input's document ids, by position, if it had any.
+    #[getter]
+    fn _doc_ids(&self) -> Option<Vec<String>> {
+        self.index.document_ids().map(<[String]>::to_vec)
+    }
+
+    /// The component id of each token, if the index was built from tokens.
+    #[getter]
+    fn _vocabulary(&self) -> Option<std::collections::HashMap<String, usize>> {
+        Some(self.index.token_to_id_map().clone())
+    }
+
+    /// Bytes held by the index, under vectorium's `SpaceUsage` accounting.
+    #[getter]
+    fn _space_usage_bytes(&self) -> usize {
+        vectorium::SpaceUsage::space_usage_bytes(&*self.index)
+    }
+
     pub fn get_doc_ids_in_postings(&self, list_id: usize) -> PyResult<Vec<usize>> {
         Ok(self.index.get_doc_ids_in_postings(list_id))
     }
@@ -80,7 +156,9 @@ impl SeismicIndexDotPacking8 {
             PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("Failed to load index: {:?}", e))
         })?;
 
-        Ok(SeismicIndexDotPacking8 { index })
+        Ok(SeismicIndexDotPacking8 {
+            index: std::sync::Arc::new(index),
+        })
     }
 
     /// Save the index to disk in binary format.
@@ -139,9 +217,10 @@ impl SeismicIndexDotPacking8 {
     /// Load a KNN graph from disk and attach it to the index.
     #[pyo3(signature = (knn_path, nknn=None))]
     #[pyo3(text_signature = "(self, knn_path, nknn=None)")]
-    pub fn load_knn(&mut self, knn_path: &str, nknn: Option<usize>) {
-        let knn = Knn::new_from_serialized(knn_path, nknn);
-        self.index.add_knn(knn);
+    pub fn load_knn(&mut self, knn_path: &str, nknn: Option<usize>) -> PyResult<()> {
+        let index = super::exclusive(&mut self.index)?;
+        index.add_knn(Knn::new_from_serialized(knn_path, nknn));
+        Ok(())
     }
 
     /// Build a DotPacking8-compressed index from a `.jsonl` or `.tar.gz` dataset file.
@@ -169,49 +248,55 @@ impl SeismicIndexDotPacking8 {
         num_threads: usize,
     ) -> PyResult<SeismicIndexDotPacking8> {
         let _ = batched_indexing;
-        rayon::ThreadPoolBuilder::new()
+        let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(num_threads)
             .build()
-            .unwrap();
+            .map_err(|e| {
+                pyo3::exceptions::PyValueError::new_err(format!(
+                    "cannot build a {num_threads}-thread pool: {e}"
+                ))
+            })?;
+        // Every parallel step of the build runs on this pool.
+        pool.install(|| {
+            let knn_config = KnnConfiguration::new(nknn, knn_path);
 
-        let knn_config = KnnConfiguration::new(nknn, knn_path);
+            let config = Configuration::default()
+                .pruning_strategy(PruningStrategy::GlobalThreshold {
+                    n_postings,
+                    max_fraction,
+                })
+                .blocking_strategy(BlockingStrategy::RandomKmeans {
+                    centroid_fraction,
+                    min_cluster_size,
+                    clustering_algorithm: ClusteringAlgorithm::RandomKmeansInvertedIndexApprox {
+                        doc_cut,
+                    },
+                })
+                .summarization_strategy(SummarizationStrategy::EnergyPreserving { summary_energy })
+                .knn(knn_config);
 
-        let config = Configuration::default()
-            .pruning_strategy(PruningStrategy::GlobalThreshold {
-                n_postings,
-                max_fraction,
+            println!("\nBuilding the index (standard u16)...");
+            println!("{:?}", config);
+
+            let standard_index: Index<IndexDataset> = Index::from_file(
+                &input_path.to_owned(),
+                config,
+                input_token_to_id_map,
+                load_content,
+            )
+            .map_err(|e| {
+                PyErr::new::<pyo3::exceptions::PyIOError, _>(format!(
+                    "Failed to build index from file: {}. Error: {}",
+                    input_path, e
+                ))
+            })?;
+
+            println!("Converting to DotPacking8...");
+            let dotpacking8_index = standard_index.convert_dataset_into::<DotPacking8Dataset>();
+
+            Ok(SeismicIndexDotPacking8 {
+                index: std::sync::Arc::new(dotpacking8_index),
             })
-            .blocking_strategy(BlockingStrategy::RandomKmeans {
-                centroid_fraction,
-                min_cluster_size,
-                clustering_algorithm: ClusteringAlgorithm::RandomKmeansInvertedIndexApprox {
-                    doc_cut,
-                },
-            })
-            .summarization_strategy(SummarizationStrategy::EnergyPreserving { summary_energy })
-            .knn(knn_config);
-
-        println!("\nBuilding the index (standard u16)...");
-        println!("{:?}", config);
-
-        let standard_index: Index<IndexDataset> = Index::from_file(
-            &input_path.to_owned(),
-            config,
-            input_token_to_id_map,
-            load_content,
-        )
-        .map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyIOError, _>(format!(
-                "Failed to build index from file: {}. Error: {}",
-                input_path, e
-            ))
-        })?;
-
-        println!("Converting to DotPacking8...");
-        let dotpacking8_index = standard_index.convert_dataset_into::<DotPacking8Dataset>();
-
-        Ok(SeismicIndexDotPacking8 {
-            index: dotpacking8_index,
         })
     }
 
@@ -250,38 +335,44 @@ impl SeismicIndexDotPacking8 {
         num_threads: usize,
     ) -> PyResult<SeismicIndexDotPacking8> {
         let _ = batched_indexing;
-        rayon::ThreadPoolBuilder::new()
+        let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(num_threads)
             .build()
-            .unwrap();
+            .map_err(|e| {
+                pyo3::exceptions::PyValueError::new_err(format!(
+                    "cannot build a {num_threads}-thread pool: {e}"
+                ))
+            })?;
+        // Every parallel step of the build runs on this pool.
+        pool.install(|| {
+            let knn_config = KnnConfiguration::new(nknn, knn_path);
 
-        let knn_config = KnnConfiguration::new(nknn, knn_path);
+            let config = Configuration::default()
+                .pruning_strategy(PruningStrategy::GlobalThreshold {
+                    n_postings,
+                    max_fraction,
+                })
+                .blocking_strategy(BlockingStrategy::RandomKmeans {
+                    centroid_fraction,
+                    min_cluster_size,
+                    clustering_algorithm: ClusteringAlgorithm::RandomKmeansInvertedIndexApprox {
+                        doc_cut,
+                    },
+                })
+                .summarization_strategy(SummarizationStrategy::EnergyPreserving { summary_energy })
+                .knn(knn_config);
 
-        let config = Configuration::default()
-            .pruning_strategy(PruningStrategy::GlobalThreshold {
-                n_postings,
-                max_fraction,
+            println!("\nBuilding the index (standard u16)...");
+            println!("{:?}", config);
+
+            let standard_index: Index<IndexDataset> = Index::from_dataset(dataset.dataset, config);
+
+            println!("Converting to DotPacking8...");
+            let dotpacking8_index = standard_index.convert_dataset_into::<DotPacking8Dataset>();
+
+            Ok(SeismicIndexDotPacking8 {
+                index: std::sync::Arc::new(dotpacking8_index),
             })
-            .blocking_strategy(BlockingStrategy::RandomKmeans {
-                centroid_fraction,
-                min_cluster_size,
-                clustering_algorithm: ClusteringAlgorithm::RandomKmeansInvertedIndexApprox {
-                    doc_cut,
-                },
-            })
-            .summarization_strategy(SummarizationStrategy::EnergyPreserving { summary_energy })
-            .knn(knn_config);
-
-        println!("\nBuilding the index (standard u16)...");
-        println!("{:?}", config);
-
-        let standard_index: Index<IndexDataset> = Index::from_dataset(dataset.dataset, config);
-
-        println!("Converting to DotPacking8...");
-        let dotpacking8_index = standard_index.convert_dataset_into::<DotPacking8Dataset>();
-
-        Ok(SeismicIndexDotPacking8 {
-            index: dotpacking8_index,
         })
     }
 
@@ -365,38 +456,43 @@ impl SeismicIndexDotPacking8 {
         sorted: bool,
         num_threads: usize,
     ) -> PyResult<Vec<Vec<(String, f32, String)>>> {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(num_threads)
-            .build()
-            .unwrap();
-
         let queries_ids = extract_tokens("queries_ids", queries_ids)?;
         let qc = extract_tokens_list("query_components", &query_components)?;
         let qv = extract_values_list("query_values", &query_values)?;
 
-        let results: Vec<_> = queries_ids
-            .iter()
-            .zip(qc.iter())
-            .zip(qv.iter())
-            .par_bridge()
-            .progress_count(queries_ids.len() as u64)
-            .map(|((query_id, components), values)| {
-                self.index
-                    .search(
-                        query_id,
-                        components,
-                        values,
-                        k,
-                        query_cut,
-                        heap_factor,
-                        n_knn,
-                        sorted,
-                    )
-                    .into_iter()
-                    .map(|r| r.to_tuple())
-                    .collect()
-            })
-            .collect();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(num_threads)
+            .build()
+            .map_err(|e| {
+                pyo3::exceptions::PyValueError::new_err(format!(
+                    "cannot build a {num_threads}-thread pool: {e}"
+                ))
+            })?;
+        let results: Vec<_> = pool.install(|| {
+            queries_ids
+                .iter()
+                .zip(qc.iter())
+                .zip(qv.iter())
+                .par_bridge()
+                .progress_count(queries_ids.len() as u64)
+                .map(|((query_id, components), values)| {
+                    self.index
+                        .search(
+                            query_id,
+                            components,
+                            values,
+                            k,
+                            query_cut,
+                            heap_factor,
+                            n_knn,
+                            sorted,
+                        )
+                        .into_iter()
+                        .map(|r| r.to_tuple())
+                        .collect()
+                })
+                .collect()
+        });
 
         Ok(results)
     }

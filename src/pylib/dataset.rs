@@ -9,7 +9,7 @@ macro_rules! impl_seismic_dataset {
         /// tokens are strings and values are float32.
         ///
         #[derive(Clone)]
-        #[pyclass(name = $py_name)]
+        #[pyclass(name = $py_name, from_py_object)]
         pub struct $rust_name {
             dataset: crate::SeismicDataset<$Key>,
         }
@@ -234,29 +234,31 @@ macro_rules! impl_seismic_dataset {
                 k: usize,
                 num_threads: usize,
             ) -> PyResult<Vec<Vec<(String, f32, String)>>> {
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(num_threads)
-                    .build()
-                    .unwrap();
 
                 let queries_ids = extract_tokens("queries_ids", queries_ids)?;
                 let qc = extract_tokens_list("query_components", &query_components)?;
                 let qv = extract_values_list("query_values", &query_values)?;
 
-                let results: Vec<_> = queries_ids
-                    .iter()
-                    .zip(qc.iter())
-                    .zip(qv.iter())
-                    .par_bridge()
-                    .progress_count(queries_ids.len() as u64)
-                    .map(|((query_id, components), values)| {
-                        self.dataset
-                            .search(query_id, components, values, k)
-                            .into_iter()
-                            .map(|r| r.to_tuple())
-                            .collect()
-                    })
-                    .collect();
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(num_threads)
+                    .build()
+                    .map_err(|e| PyValueError::new_err(format!("cannot build a {num_threads}-thread pool: {e}")))?;
+                let results: Vec<_> = pool.install(|| {
+                    queries_ids
+                        .iter()
+                        .zip(qc.iter())
+                        .zip(qv.iter())
+                        .par_bridge()
+                        .progress_count(queries_ids.len() as u64)
+                        .map(|((query_id, components), values)| {
+                            self.dataset
+                                .search(query_id, components, values, k)
+                                .into_iter()
+                                .map(|r| r.to_tuple())
+                                .collect()
+                        })
+                        .collect()
+                });
 
                 Ok(results)
             }

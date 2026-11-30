@@ -60,3 +60,6 @@ grid_seismic_*/
 # Jupyter virtual documents cache
 .virtual_documents/
 **/.virtual_documents/
+# Python bindings: the native module built by maturin develop, and bytecode caches
+python/*/*.so
+__pycache__/

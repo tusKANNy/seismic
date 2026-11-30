@@ -331,6 +331,17 @@ where
         &self.inverted_index
     }
 
+    /// The document ids of the input, by internal vector id, when the index was built from
+    /// documents with ids (JSON input or a `SeismicDataset`).
+    pub fn document_ids(&self) -> Option<&[String]> {
+        self.document_mapping.as_deref()
+    }
+
+    /// The component id of each token of the vocabulary.
+    pub fn token_to_id_map(&self) -> &HashMap<String, usize> {
+        &self.token_to_id_map
+    }
+
     pub fn dataset(&self) -> &S {
         self.inverted_index.dataset()
     }
