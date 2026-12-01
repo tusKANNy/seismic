@@ -69,7 +69,7 @@ index = seismic.build("documents.jsonl")
 distances, ids = index.search(queries, k=10, query_cut=10, heap_factor=0.7)
 # One query: a (components, values) pair or a {token: weight} dict -> arrays of shape (k,).
 # A batch -> arrays of shape (n_queries, k). ids are positions in the input, padded with -1.
-doc_ids = index.doc_ids[ids]           # the input's document ids, when it has them
+doc_ids = index.doc_ids[ids]           # map valid positions to document ids (filter ids >= 0 if padded)
 
 index.save("my.index")
 index = seismic.load("my.index")

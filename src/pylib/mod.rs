@@ -1146,6 +1146,7 @@ macro_rules! impl_seismic_index_raw {
             ///     nknn (int, optional): Number of KNN neighbors to compute or load (default: 0).
             ///     knn_path (str, optional): Path to a precomputed KNN file.
             ///     batched_indexing (int, optional): Optional batch size for indexing to reduce memory usage.
+            ///     num_threads (int, optional): Number of threads for parallel indexing (default: 0 = use Rayon default).
             ///
             /// Returns:
             ///     SeismicIndexRaw: A newly constructed raw index.
@@ -1164,10 +1165,11 @@ macro_rules! impl_seismic_index_raw {
                 doc_cut=15,
                 nknn=0,
                 knn_path=None,
-                batched_indexing=None
+                batched_indexing=None,
+                num_threads=0
             ))]
             #[pyo3(
-                text_signature = "(input_file, n_postings=3500, centroid_fraction=0.1, min_cluster_size=2, summary_energy=0.4, max_fraction=1.5, doc_cut=15, nknn=0, knn_path=None, batched_indexing=None)"
+                text_signature = "(input_file, n_postings=3500, centroid_fraction=0.1, min_cluster_size=2, summary_energy=0.4, max_fraction=1.5, doc_cut=15, nknn=0, knn_path=None, batched_indexing=None, num_threads=0)"
             )]
             pub fn build(
                 input_file: &str,
@@ -1181,33 +1183,46 @@ macro_rules! impl_seismic_index_raw {
                 nknn: usize,
                 knn_path: Option<String>,
                 batched_indexing: Option<usize>,
+                num_threads: usize,
             ) -> PyResult<$rust_name> {
                 let _ = batched_indexing;
-                let dataset = vectorium::read_seismic_format::<$Key, f32, DotProduct>(input_file)
-                    .unwrap();
-                let dataset = quantize_f32_dataset_to_f16(dataset);
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(num_threads)
+                    .build()
+                    .map_err(|e| PyValueError::new_err(format!("cannot build a {num_threads}-thread pool: {e}")))?;
+                // Every parallel step of the build runs on this pool.
+                pool.install(|| {
+                    let dataset = vectorium::read_seismic_format::<$Key, f32, DotProduct>(input_file)
+                        .map_err(|e| {
+                            PyErr::new::<pyo3::exceptions::PyIOError, _>(format!(
+                                "Failed to build index from file: {}. Error: {}",
+                                input_file, e
+                            ))
+                        })?;
+                    let dataset = quantize_f32_dataset_to_f16(dataset);
 
-                let knn_config = KnnConfiguration::new(nknn, knn_path);
+                    let knn_config = KnnConfiguration::new(nknn, knn_path);
 
-                let config = Configuration::default()
-                    .pruning_strategy(PruningStrategy::GlobalThreshold {
-                        n_postings,
-                        max_fraction,
-                    })
-                    .blocking_strategy(BlockingStrategy::RandomKmeans {
-                        centroid_fraction,
-                        min_cluster_size,
-                        clustering_algorithm: ClusteringAlgorithm::RandomKmeansInvertedIndexApprox {
-                            doc_cut,
-                        },
-                    })
-                    .summarization_strategy(SummarizationStrategy::EnergyPreserving { summary_energy })
-                    .knn(knn_config);
-                println!("\nBuilding the index...");
-                println!("{:?}", config);
+                    let config = Configuration::default()
+                        .pruning_strategy(PruningStrategy::GlobalThreshold {
+                            n_postings,
+                            max_fraction,
+                        })
+                        .blocking_strategy(BlockingStrategy::RandomKmeans {
+                            centroid_fraction,
+                            min_cluster_size,
+                            clustering_algorithm: ClusteringAlgorithm::RandomKmeansInvertedIndexApprox {
+                                doc_cut,
+                            },
+                        })
+                        .summarization_strategy(SummarizationStrategy::EnergyPreserving { summary_energy })
+                        .knn(knn_config);
+                    println!("\nBuilding the index...");
+                    println!("{:?}", config);
 
-                let inverted_index = InvertedIndexBase::build(dataset, config);
-                Ok($rust_name { inverted_index: std::sync::Arc::new(inverted_index) })
+                    let inverted_index = InvertedIndexBase::build(dataset, config);
+                    Ok($rust_name { inverted_index: std::sync::Arc::new(inverted_index) })
+                })
             }
 
             /// Perform a nearest neighbor search on a single sparse query.
@@ -1316,17 +1331,23 @@ macro_rules! impl_seismic_index_raw {
                 n_knn: usize,
                 sorted: bool,
                 num_threads: usize,
-            ) -> Vec<Vec<(f32, usize)>> {
+            ) -> PyResult<Vec<Vec<(f32, usize)>>> {
                 let pool = rayon::ThreadPoolBuilder::new()
                     .num_threads(num_threads)
                     .build()
-                    .expect("cannot build the thread pool");
-                // Every parallel step of the build runs on this pool.
+                    .map_err(|e| PyValueError::new_err(format!("cannot build a {num_threads}-thread pool: {e}")))?;
+                // Every parallel step of the search runs on this pool.
                 pool.install(|| {
                     let queries =
-                        vectorium::read_seismic_format::<$Key, f32, DotProduct>(query_path).unwrap();
+                        vectorium::read_seismic_format::<$Key, f32, DotProduct>(query_path)
+                            .map_err(|e| {
+                                PyErr::new::<pyo3::exceptions::PyIOError, _>(format!(
+                                    "Failed to read queries from file: {}. Error: {}",
+                                    query_path, e
+                                ))
+                            })?;
 
-                    queries
+                    Ok(queries
                         .par_iter()
                         .map(|query| {
                             self.inverted_index
@@ -1342,7 +1363,7 @@ macro_rules! impl_seismic_index_raw {
                                 .map(|result| (result.distance.distance(), result.vector as usize))
                                 .collect()
                         })
-                        .collect::<Vec<_>>()
+                        .collect::<Vec<_>>())
                 })
             }
 

@@ -29,6 +29,7 @@ use crate::SearchParams;
 
 const MAGIC: &[u8; 8] = b"SEISMIC\0";
 const FORMAT_VERSION: u32 = 1;
+const MAX_CLASS_NAME_LEN: u32 = 256;
 
 /// The bincode configuration of `vectorium::IndexSerializer`.
 fn bincode_config() -> impl bincode::config::Config {
@@ -69,6 +70,8 @@ impl Saved {
 pub(crate) fn open(path: &str) -> PyResult<Saved> {
     let err = |e: String| PyIOError::new_err(format!("cannot load index from {path:?}: {e}"));
     let mut reader = BufReader::new(File::open(path).map_err(|e| err(e.to_string()))?);
+
+    // 1. Verify the 8-byte magic prefix that distinguishes Index.save files from legacy raw files.
     let mut magic = [0u8; 8];
     reader
         .read_exact(&mut magic)
@@ -81,6 +84,8 @@ pub(crate) fn open(path: &str) -> PyResult<Saved> {
                 .into(),
         ));
     }
+
+    // 2. Check the little-endian format version.
     let mut word = [0u8; 4];
     reader
         .read_exact(&mut word)
@@ -92,10 +97,18 @@ pub(crate) fn open(path: &str) -> PyResult<Saved> {
              {FORMAT_VERSION}"
         )));
     }
+
+    // 3. Read the UTF-8 Python class name, leaving `reader` positioned at the bincode payload.
     reader
         .read_exact(&mut word)
         .map_err(|e| err(e.to_string()))?;
-    let mut class = vec![0u8; u32::from_le_bytes(word) as usize];
+    let class_len = u32::from_le_bytes(word);
+    if class_len > MAX_CLASS_NAME_LEN {
+        return Err(err(format!(
+            "invalid header: class name length {class_len} exceeds {MAX_CLASS_NAME_LEN}"
+        )));
+    }
+    let mut class = vec![0u8; class_len as usize];
     reader
         .read_exact(&mut class)
         .map_err(|e| err(e.to_string()))?;
@@ -137,6 +150,8 @@ where
     if k == 0 {
         return Err(PyValueError::new_err("k must be at least 1"));
     }
+
+    // Borrow the contiguous NumPy buffers without copying and validate CSR invariants.
     let components = components.as_slice()?;
     let values = values.as_slice()?;
     let offsets = offsets
@@ -162,6 +177,8 @@ where
         ));
     }
 
+    // Execute a single query: narrow component ids from u32 to C (dropping out-of-range ids,
+    // which cannot match any posting list) and delegate to `vectorium::Index::search`.
     let one = |q: usize| -> Vec<(f32, i64)> {
         let (comps, vals): (Vec<C>, Vec<f32>) = components[offsets[q]..offsets[q + 1]]
             .iter()
@@ -174,6 +191,8 @@ where
             .map(|s| (s.distance.distance(), s.vector as i64))
             .collect()
     };
+
+    // Release the Python GIL while running the search batch (serial, global Rayon pool, or custom pool).
     let per_query: Vec<Vec<(f32, i64)>> = py.detach(|| -> PyResult<_> {
         Ok(match num_threads {
             1 => (0..n_queries).map(one).collect(),
@@ -186,6 +205,7 @@ where
         })
     })?;
 
+    // Flatten into fixed-size (n_queries * k) buffers, padding missing results with (inf, -1).
     let mut distances = Vec::with_capacity(n_queries * k);
     let mut ids = Vec::with_capacity(n_queries * k);
     for results in per_query {
@@ -197,6 +217,7 @@ where
         distances.extend(std::iter::repeat_n(f32::INFINITY, k - found));
         ids.extend(std::iter::repeat_n(-1, k - found));
     }
+    // Hand ownership of the Rust Vecs directly to NumPy (no extra copy).
     Ok((
         PyArray1::from_vec(py, distances).unbind(),
         PyArray1::from_vec(py, ids).unbind(),

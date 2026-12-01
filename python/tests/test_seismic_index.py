@@ -103,7 +103,7 @@ def test_files_build_the_same_index():
         binf, jsonf = os.path.join(tmp, "d.bin"), os.path.join(tmp, "d.jsonl")
         write_bin(binf, DOCS)
         write_jsonl(jsonf, DOCS)
-        from_bin = seismic.build(binf, **PARAMS)
+        from_bin = seismic.build(binf, num_threads=1, **PARAMS)
         from_json = seismic.build(jsonf, **PARAMS)
     assert isinstance(from_bin.native, seismic.SeismicIndexRaw)
     assert from_bin.doc_ids is None and from_bin.vocabulary is None
@@ -126,6 +126,11 @@ def test_token_documents():
     assert list(ids) == [1, 2, -1]
     np.testing.assert_allclose(dist[:2], [2.0, 0.1], rtol=1e-2)
     assert list(index.doc_ids[ids[:2]]) == ["b", "c"]
+    assert index.doc_ids is index.doc_ids  # cached across accesses
+    with pytest.raises(ValueError, match="components must be"):
+        seismic.build(docs, components="invalid")
+    with pytest.raises(ValueError, match="2 components but 1 values"):
+        index.search((["apple", "pie"], [1.0]), k=2)
 
 
 def test_save_load(index):
@@ -136,6 +141,11 @@ def test_save_load(index):
         loaded = seismic.load(path)
         with pytest.raises(OSError, match="not a file written by seismic.Index.save"):
             seismic.load(os.path.join(os.path.dirname(seismic.__file__), "__init__.py"))
+        bad_header = os.path.join(tmp, "bad.index")
+        with open(bad_header, "wb") as f:
+            f.write(b"SEISMIC\0" + struct.pack("<II", 1, 0xFFFF_FFFF))
+        with pytest.raises(OSError, match="invalid header"):
+            seismic.load(bad_header)
     assert type(loaded.native) is type(index.native)
     after = loaded.search(QUERIES, k=10)
     np.testing.assert_array_equal(before[0], after[0])
@@ -168,6 +178,11 @@ def test_input_errors():
     # A leading empty document: Seismic would skip it and shift every position after it.
     with pytest.raises(ValueError, match="document 0 has no components"):
         seismic.build((comps, vals, np.concatenate([[0], offs])))
+    # Decreasing offsets are rejected without materializing a full diff array.
+    bad_offs = offs.copy()
+    bad_offs[2] = bad_offs[1] - 1
+    with pytest.raises(ValueError, match="non-decreasing"):
+        seismic.build((comps, vals, bad_offs))
     with pytest.raises(ValueError, match="cannot read"):
         seismic.build("documents.csv")
     with pytest.raises(TypeError):
