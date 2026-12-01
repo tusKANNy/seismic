@@ -1,0 +1,67 @@
+name: Tests
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+
+# The toolchain comes from rust-toolchain.toml: rustup installs the pinned nightly on first use.
+jobs:
+  rust:
+    name: Rust tests and builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Rust tests
+        run: cargo test --release
+
+      - name: Build without the Python bindings
+        run: cargo build --release --no-default-features
+
+      - name: Build for baseline x86-64, no AVX (portable kernels)
+        run: RUSTFLAGS="-C target-cpu=x86-64 -C target-feature=-avx,-avx2" cargo build --release
+
+      - name: Build for the native CPU
+        run: RUSTFLAGS="-C target-cpu=native" cargo build --release
+
+  python:
+    name: Python tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest and newest supported Python versions on Linux x86_64, plus Linux ARM64 and
+          # Apple silicon.
+          - { os: ubuntu-latest, python-version: "3.10" }
+          - { os: ubuntu-latest, python-version: "3.14" }
+          - { os: ubuntu-24.04-arm, python-version: "3.14" }
+          - { os: macos-latest, python-version: "3.14" }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Build and install seismic
+        run: |
+          python -m venv .venv
+          source .venv/bin/activate
+          pip install maturin numpy scipy pytest
+          maturin develop --release
+
+      - name: Python tests
+        run: |
+          source .venv/bin/activate
+          python -c "import seismic; print(seismic.build, seismic.SeismicIndex)"
+          pytest -v python/tests

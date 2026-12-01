@@ -34,9 +34,9 @@ pub mod value_types;
 // Seismic uses those directly.
 pub mod utils;
 
+pub use vectorium::{BlockedSparseDataset, BlockedSparseEncoder};
 /// Type aliases for quantized fixed-point types (re-exported from vectorium).
 pub use vectorium::{FixedU8Q, FixedU16Q};
-pub use vectorium::{BlockedSparseEncoder, BlockedSparseDataset};
 
 #[cfg(feature = "python")]
 pub mod pylib;
@@ -58,11 +58,15 @@ use {
 };
 
 #[cfg(feature = "python")]
-/// A Python module implemented in Rust. The name of this function must match the `lib.name`
-/// setting in the `Cargo.toml`, otherwise Python will not be able to import the module.
+/// The native Python module, `seismic._seismic`. The package `seismic` (python/seismic) wraps it.
+///
+/// Public so that a package bundling several libraries (tuskanny) can add Seismic's classes to a
+/// submodule of its own module.
 #[pymodule]
-fn seismic(m: &Bound<'_, PyModule>) -> PyResult<()> {
+#[pyo3(name = "_seismic")]
+pub fn seismic(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(get_seismic_string, m)?)?;
+    m.add_function(wrap_pyfunction!(pylib::load, m)?)?;
     m.add_class::<PySeismicIndex>()?;
     m.add_class::<PySeismicIndexLV>()?;
     m.add_class::<SeismicIndexRaw>()?;

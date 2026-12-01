@@ -1,0 +1,10 @@
+# Builds from this directory compile for the CPU of the machine that runs the build, so that a
+# source build (`cargo build`, `maturin develop`, or `pip install` from the source distribution)
+# uses every SIMD extension the CPU has. Without it, rustc targets the oldest CPUs of the platform;
+# on x86_64 that disables AVX2, FMA and F16C. On a Broadwell Xeon, Seismic's search over f16 values
+# was about 4 times slower in such a build (single thread).
+#
+# The result runs only on CPUs with the same extensions. Builds meant for other machines, such as
+# the published wheels, set RUSTFLAGS, which replaces these flags.
+[build]
+rustflags = ["-C", "target-cpu=native"]

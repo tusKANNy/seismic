@@ -4,9 +4,9 @@ build-backend = "maturin"
 
 [project]
 name = "pyseismic-lsr"
-version = "0.6.0"
+version = "0.7.0"
 description = "Seismic: A high-performance data structure for fast retrieval over learned sparse representations."
-requires-python = ">=3.7"
+requires-python = ">=3.10"
 classifiers = [
     "Programming Language :: Rust",
     "Programming Language :: Python :: Implementation :: CPython",
@@ -33,3 +33,6 @@ dependencies = [
 
 [tool.maturin]
 features = ["default", "python"]
+# The pure-Python package `seismic` (python/seismic) wraps the native module `seismic._seismic`.
+python-source = "python"
+module-name = "seismic._seismic"

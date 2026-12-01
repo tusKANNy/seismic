@@ -1,11 +1,59 @@
 # Changes
 
-## Unreleased
+## 0.7.0
 
-- vectorium 0.11.0 (`ab18e9e`) → 0.11.1 (tag `v0.11.1`, `406640c`). vectorium now takes the
-  forward-index prefetch cap from the caller; Seismic passes 512 bytes, the value 0.11.0 hard-coded,
-  so search behaviour is unchanged. Same vectorium as kANNolo 0.14+, so a Seismic index can be the
-  first stage of kANNolo's `RerankIndex`. Indexes built with 0.6.0 load unchanged.
+Seismic moves to vectorium 0.12.0, the version kANNolo 0.18 and tachiom 0.8 use, so the three
+libraries can be built together into one package.
+
+### Breaking changes
+
+- **vectorium 0.12.0** (tag `v0.12.0`). Seismic re-exports vectorium types, so Rust dependents must
+  use vectorium 0.12.0 too. vectorium 0.11.0 (`ab18e9e`) → 0.11.1 (tag `v0.11.1`, `406640c`) →
+  0.12.0. 0.11.1 takes the forward-index prefetch cap from the caller. Seismic passes 512 bytes, the
+  value 0.11.0 hard-coded, so search behaviour is unchanged. A Seismic index implements the same
+  `vectorium::Index` as kANNolo's indexes, so it can be the first stage of kANNolo's `RerankIndex`.
+- **Python 3.10 or newer** (3.9 reached its end of life in October 2025). PyO3 and numpy
+  0.26 → 0.29.
+
+### Added
+
+- **One Python entry point**, with the conventions shared by the tusKANNy libraries:
+  `seismic.build(data, ...)` builds from in-memory data (a scipy.sparse matrix, a
+  `(components, values, offsets)` tuple, a list of `{token: weight}` dicts) or a file (`.bin`,
+  `.jsonl`, `.json`, `.tar.gz`). It picks the class from `components="auto"|"u16"|"u32"` and
+  `encoder="f16"|"dotpacking8"`. `Index.search(queries, k, ...)` takes one query or a batch and
+  returns `(distances, ids)` NumPy arrays. `ids` are the documents' positions (padded with `-1`
+  and distance `inf`), and `index.doc_ids[ids]` gives the input's document ids. `Index.save` and
+  `seismic.load(path)` save and load any class. `Index.native` is the wrapped class instance.
+  `seismic.load(path, cls=seismic.SeismicIndex)` also reads a file written by a class's own
+  `save`, which has no header naming its class.
+- `Index.search` honours `num_threads` (0: every core, 1: serially, n: n threads).
+
+### Fixes
+
+- **`num_threads` is honoured** by the Python `build`, `build_from_dataset` and `batch_search`
+  of every class. They created a thread pool of that size but ran on the global pool, so they
+  always used every core.
+
+### Compatibility
+
+- Indexes built with 0.6.0 load unchanged, and searching them returns the same results as 0.6.0.
+- The classes (`SeismicIndex`, `SeismicIndexRaw`, ..., `SeismicDataset`) keep their APIs. The
+  native module is now `seismic._seismic`. A pure-Python `seismic` package re-exports the classes,
+  so `import seismic` and `from seismic import SeismicIndex` work as before.
+- The classes hold their index in an `Arc`, so tuskanny composes them with kANNolo rescoring stages
+  without copying them. `build_knn` and `load_knn` raise `RuntimeError` while the index is shared
+  this way. Otherwise they return `None`, as before.
+
+### Other changes
+
+- `toolkit` is pinned to revision `b26cb3a`, the one kANNolo uses (it followed the default branch).
+- The toolchain is pinned to `nightly-2026-10-16` (it was the latest `nightly`).
+- **Source builds target the local CPU**: `.cargo/config.toml` sets `-C target-cpu=native`, so
+  `cargo build`, `maturin develop` and `pip install` from the source distribution use every SIMD
+  extension of the machine that builds them. The result runs only on CPUs with the same
+  extensions. **Wheels built for distribution must set `RUSTFLAGS`**, which replaces this setting,
+  e.g. `RUSTFLAGS="-C target-feature=+avx2,+fma,+f16c"` as kANNolo's wheels do on x86_64.
 
 ## 0.6.0
 

@@ -121,6 +121,18 @@ pub(crate) fn add_document_error(message: String, tokens: &[String]) -> PyErr {
     }
 }
 
+/// The index behind `index`, for a method that changes it. Returns an error if the index is
+/// shared, because a composed index (for example `kannolo.compose` in tuskanny) may use it as its
+/// first stage.
+pub(crate) fn exclusive<T>(index: &mut std::sync::Arc<T>) -> PyResult<&mut T> {
+    std::sync::Arc::get_mut(index).ok_or_else(|| {
+        pyo3::exceptions::PyRuntimeError::new_err(
+            "this index is shared with a composed index (for example the first stage of \
+             kannolo.compose) and cannot be modified; modify it before composing it",
+        )
+    })
+}
+
 macro_rules! impl_seismic_index {
     ($rust_name:ident, $py_name:literal, $Key:ty, $dataset_type:ident) => {
         /// A Python wrapper around the SeismicIndex data structure.
@@ -130,11 +142,71 @@ macro_rules! impl_seismic_index {
         /// dataset using `build` or `build_from_dataset`. See these methods for further details.
         #[pyclass(name= $py_name)]
         pub struct $rust_name {
-            index: Index<IndexDataset<$Key>>,
+            index: std::sync::Arc<Index<IndexDataset<$Key>>>,
+        }
+
+        impl $rust_name {
+            /// The index as a shared `Arc`, so that tuskanny can compose it with kANNolo rescoring
+            /// stages without copying it.
+            pub fn shared_index(&self) -> std::sync::Arc<Index<IndexDataset<$Key>>> {
+                std::sync::Arc::clone(&self.index)
+            }
+
+            /// The class name `seismic.load` dispatches on.
+            pub(crate) const CLASS: &'static str = $py_name;
+
+            pub(crate) fn from_index(index: Index<IndexDataset<$Key>>) -> Self {
+                Self { index: std::sync::Arc::new(index) }
+            }
         }
 
         #[pymethods]
         impl $rust_name {
+
+            /// Backend of `seismic.Index.search`: a batch of queries given by component id, in CSR
+            /// form. Returns `(distances, ids)`, each flattened to `n_queries * k`.
+            #[pyo3(signature = (components, values, offsets, k, query_cut, heap_factor, n_knn, first_sorted, num_threads))]
+            #[allow(clippy::too_many_arguments)]
+            fn _search_csr(
+                &self,
+                py: Python<'_>,
+                components: numpy::PyReadonlyArray1<'_, u32>,
+                values: numpy::PyReadonlyArray1<'_, f32>,
+                offsets: numpy::PyReadonlyArray1<'_, i64>,
+                k: usize,
+                query_cut: usize,
+                heap_factor: f32,
+                n_knn: usize,
+                first_sorted: bool,
+                num_threads: usize,
+            ) -> PyResult<unified::SearchOutput> {
+                let params = crate::SearchParams { query_cut, heap_factor, n_knn, first_sorted };
+                unified::search_csr(py, &*self.index, components, values, offsets, k, params, num_threads)
+            }
+
+            /// Backend of `seismic.Index.save`: writes a header naming the class, then the index.
+            /// `seismic.load` reads the file back.
+            fn _save(&self, py: Python<'_>, path: &str) -> PyResult<()> {
+                py.detach(|| unified::save(path, Self::CLASS, &*self.index))
+            }
+
+            /// The input's document ids, by position, if it had any.
+            #[getter]
+            fn _doc_ids(&self) -> Option<Vec<String>> {
+                self.index.document_ids().map(<[String]>::to_vec)
+            }
+
+            /// The component id of each token, if the index was built from tokens.
+            #[getter]
+            fn _vocabulary(&self) -> Option<std::collections::HashMap<String, usize>> {
+                Some(self.index.token_to_id_map().clone())
+            }
+
+            /// Bytes held by the index, under vectorium's `SpaceUsage` accounting.
+            #[getter]
+            fn _space_usage_bytes(&self) -> usize {
+                vectorium::SpaceUsage::space_usage_bytes(&*self.index)
+            }
 
             pub fn get_doc_ids_in_postings(&self, list_id: usize) -> PyResult<Vec<usize>> {
                 Ok(self.index.inverted_index().get_doc_ids_in_postings(list_id))
@@ -265,7 +337,7 @@ macro_rules! impl_seismic_index {
                 let index: Index<IndexDataset<$Key>> = Index::load_index(index_path)
                     .map_err(|e| PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("Failed to load index: {:?}", e)))?;
 
-                Ok($rust_name { index })
+                Ok($rust_name { index: std::sync::Arc::new(index) })
             }
 
             /// Save the current SeismicIndex to disk in binary format.
@@ -311,9 +383,11 @@ macro_rules! impl_seismic_index {
             ///     >>> index.build_knn(10)
             #[pyo3(signature = (nknn))]
             #[pyo3(text_signature = "(self, nknn)")]
-            pub fn build_knn(&mut self, nknn: usize) {
-                let knn = Knn::new(self.index.inverted_index(), nknn);
-                self.index.add_knn(knn);
+            pub fn build_knn(&mut self, nknn: usize) -> PyResult<()> {
+                let index = exclusive(&mut self.index)?;
+                let knn = Knn::new(index.inverted_index(), nknn);
+                index.add_knn(knn);
+                Ok(())
             }
 
             /// Save the precomputed KNN graph to disk.
@@ -363,9 +437,10 @@ macro_rules! impl_seismic_index {
             ///     >>> index.load_knn("my_index.knn")
             #[pyo3(signature = (knn_path, nknn=None))]
             #[pyo3(text_signature = "(self, knn_path, nknn=None)")]
-            pub fn load_knn(&mut self, knn_path: &str, nknn: Option<usize>) {
-                let knn = Knn::new_from_serialized(knn_path, nknn);
-                self.index.add_knn(knn);
+            pub fn load_knn(&mut self, knn_path: &str, nknn: Option<usize>) -> PyResult<()> {
+                let index = exclusive(&mut self.index)?;
+                index.add_knn(Knn::new_from_serialized(knn_path, nknn));
+                Ok(())
             }
 
              /*
@@ -424,41 +499,43 @@ macro_rules! impl_seismic_index {
             num_threads: usize,
         ) -> PyResult<$rust_name> {
             let _ = batched_indexing;
-            rayon::ThreadPoolBuilder::new()
+            let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(num_threads)
                 .build()
-                .unwrap();
+                .map_err(|e| PyValueError::new_err(format!("cannot build a {num_threads}-thread pool: {e}")))?;
+            // Every parallel step of the build runs on this pool.
+            pool.install(|| {
+                let knn_config = KnnConfiguration::new(nknn, knn_path);
 
-            let knn_config = KnnConfiguration::new(nknn, knn_path);
+                let config = Configuration::default()
+                    .pruning_strategy(PruningStrategy::GlobalThreshold {
+                        n_postings,
+                        max_fraction,
+                    })
+                    .blocking_strategy(BlockingStrategy::RandomKmeans {
+                        centroid_fraction,
+                        min_cluster_size,
+                        clustering_algorithm: ClusteringAlgorithm::RandomKmeansInvertedIndexApprox {
+                            doc_cut,
+                        },
+                    })
+                    .summarization_strategy(SummarizationStrategy::EnergyPreserving { summary_energy })
+                    .knn(knn_config);
 
-            let config = Configuration::default()
-                .pruning_strategy(PruningStrategy::GlobalThreshold {
-                    n_postings,
-                    max_fraction,
-                })
-                .blocking_strategy(BlockingStrategy::RandomKmeans {
-                    centroid_fraction,
-                    min_cluster_size,
-                    clustering_algorithm: ClusteringAlgorithm::RandomKmeansInvertedIndexApprox {
-                        doc_cut,
-                    },
-                })
-                .summarization_strategy(SummarizationStrategy::EnergyPreserving { summary_energy })
-                .knn(knn_config);
+                println!("\nBuilding the index...");
+                println!("{:?}", config);
 
-            println!("\nBuilding the index...");
-            println!("{:?}", config);
+                let index = Index::from_file(&input_path.to_owned(), config, input_token_to_id_map, load_content)
+                    .map_err(|e| {
+                        PyErr::new::<pyo3::exceptions::PyIOError, _>(format!(
+                            "Failed to build index from file: {}. File may not exist or be corrupted. Error: {}",
+                            input_path,
+                            e
+                        ))
+                    })?;
 
-            let index = Index::from_file(&input_path.to_owned(), config, input_token_to_id_map, load_content)
-                .map_err(|e| {
-                    PyErr::new::<pyo3::exceptions::PyIOError, _>(format!(
-                        "Failed to build index from file: {}. File may not exist or be corrupted. Error: {}",
-                        input_path,
-                        e
-                    ))
-                })?;
-
-            Ok($rust_name { index })
+                Ok($rust_name { index: std::sync::Arc::new(index) })
+            })
         }
         /// Build a SeismicIndex from an in-memory SeismicDataset.
         ///
@@ -515,34 +592,36 @@ macro_rules! impl_seismic_index {
             num_threads: usize,
         ) -> PyResult<$rust_name> {
             let _ = batched_indexing;
-            rayon::ThreadPoolBuilder::new()
+            let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(num_threads)
                 .build()
-                .unwrap();
+                .map_err(|e| PyValueError::new_err(format!("cannot build a {num_threads}-thread pool: {e}")))?;
+            // Every parallel step of the build runs on this pool.
+            pool.install(|| {
+                let knn_config = KnnConfiguration::new(nknn, knn_path);
 
-            let knn_config = KnnConfiguration::new(nknn, knn_path);
+                let config = Configuration::default()
+                    .pruning_strategy(PruningStrategy::GlobalThreshold {
+                        n_postings,
+                        max_fraction,
+                    })
+                    .blocking_strategy(BlockingStrategy::RandomKmeans {
+                        centroid_fraction,
+                        min_cluster_size,
+                        clustering_algorithm: ClusteringAlgorithm::RandomKmeansInvertedIndexApprox {
+                            doc_cut,
+                        },
+                    })
+                    .summarization_strategy(SummarizationStrategy::EnergyPreserving { summary_energy })
+                    .knn(knn_config);
 
-            let config = Configuration::default()
-                .pruning_strategy(PruningStrategy::GlobalThreshold {
-                    n_postings,
-                    max_fraction,
-                })
-                .blocking_strategy(BlockingStrategy::RandomKmeans {
-                    centroid_fraction,
-                    min_cluster_size,
-                    clustering_algorithm: ClusteringAlgorithm::RandomKmeansInvertedIndexApprox {
-                        doc_cut,
-                    },
-                })
-                .summarization_strategy(SummarizationStrategy::EnergyPreserving { summary_energy })
-                .knn(knn_config);
+                println!("\nBuilding the index...");
+                println!("{:?}", config);
 
-            println!("\nBuilding the index...");
-            println!("{:?}", config);
+                let index = Index::from_dataset(dataset.dataset, config);
 
-            let index = Index::from_dataset(dataset.dataset, config);
-
-            Ok($rust_name { index })
+                Ok($rust_name { index: std::sync::Arc::new(index) })
+            })
         }
 
         /// Perform a nearest neighbor search over the index using a single sparse query.
@@ -673,38 +752,40 @@ macro_rules! impl_seismic_index {
         sorted: bool,
         num_threads: usize,
     ) -> PyResult<Vec<Vec<(String, f32, String)>>> {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(num_threads)
-            .build()
-            .unwrap();
 
         let queries_ids = extract_tokens("queries_ids", queries_ids)?;
         let qc = extract_tokens_list("query_components", &query_components)?;
         let qv = extract_values_list("query_values", &query_values)?;
 
-        let results: Vec<_> = queries_ids
-            .iter()
-            .zip(qc.iter())
-            .zip(qv.iter())
-            .par_bridge()
-            .progress_count(queries_ids.len() as u64)
-            .map(|((query_id, components), values)| {
-                self.index
-                    .search(
-                        query_id,
-                        components,
-                        values,
-                        k,
-                        query_cut,
-                        heap_factor,
-                        n_knn,
-                        sorted,
-                    )
-                    .into_iter()
-                    .map(|r| r.to_tuple())
-                    .collect()
-            })
-            .collect();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(num_threads)
+            .build()
+            .map_err(|e| PyValueError::new_err(format!("cannot build a {num_threads}-thread pool: {e}")))?;
+        let results: Vec<_> = pool.install(|| {
+            queries_ids
+                .iter()
+                .zip(qc.iter())
+                .zip(qv.iter())
+                .par_bridge()
+                .progress_count(queries_ids.len() as u64)
+                .map(|((query_id, components), values)| {
+                    self.index
+                        .search(
+                            query_id,
+                            components,
+                            values,
+                            k,
+                            query_cut,
+                            heap_factor,
+                            n_knn,
+                            sorted,
+                        )
+                        .into_iter()
+                        .map(|r| r.to_tuple())
+                        .collect()
+                })
+                .collect()
+        });
 
         Ok(results)
     }
@@ -729,12 +810,72 @@ macro_rules! impl_seismic_index_raw {
         ///
         #[pyclass(name= $py_name)]
         pub struct $rust_name {
-            inverted_index: InvertedIndexBase<IndexDataset<$Key>>,
+            inverted_index: std::sync::Arc<InvertedIndexBase<IndexDataset<$Key>>>,
+        }
+
+        impl $rust_name {
+            /// The index as a shared `Arc`, so that tuskanny can compose it with kANNolo rescoring
+            /// stages without copying it.
+            pub fn shared_index(&self) -> std::sync::Arc<InvertedIndexBase<IndexDataset<$Key>>> {
+                std::sync::Arc::clone(&self.inverted_index)
+            }
+
+            /// The class name `seismic.load` dispatches on.
+            pub(crate) const CLASS: &'static str = $py_name;
+
+            pub(crate) fn from_index(index: InvertedIndexBase<IndexDataset<$Key>>) -> Self {
+                Self { inverted_index: std::sync::Arc::new(index) }
+            }
         }
 
 
         #[pymethods]
         impl $rust_name {
+            /// Backend of `seismic.Index.search`: a batch of queries given by component id, in CSR
+            /// form. Returns `(distances, ids)`, each flattened to `n_queries * k`.
+            #[pyo3(signature = (components, values, offsets, k, query_cut, heap_factor, n_knn, first_sorted, num_threads))]
+            #[allow(clippy::too_many_arguments)]
+            fn _search_csr(
+                &self,
+                py: Python<'_>,
+                components: numpy::PyReadonlyArray1<'_, u32>,
+                values: numpy::PyReadonlyArray1<'_, f32>,
+                offsets: numpy::PyReadonlyArray1<'_, i64>,
+                k: usize,
+                query_cut: usize,
+                heap_factor: f32,
+                n_knn: usize,
+                first_sorted: bool,
+                num_threads: usize,
+            ) -> PyResult<unified::SearchOutput> {
+                let params = crate::SearchParams { query_cut, heap_factor, n_knn, first_sorted };
+                unified::search_csr(py, &*self.inverted_index, components, values, offsets, k, params, num_threads)
+            }
+
+            /// Backend of `seismic.Index.save`: writes a header naming the class, then the index.
+            /// `seismic.load` reads the file back.
+            fn _save(&self, py: Python<'_>, path: &str) -> PyResult<()> {
+                py.detach(|| unified::save(path, Self::CLASS, &*self.inverted_index))
+            }
+
+            /// The input's document ids, by position, if it had any.
+            #[getter]
+            fn _doc_ids(&self) -> Option<Vec<String>> {
+                None
+            }
+
+            /// The component id of each token, if the index was built from tokens.
+            #[getter]
+            fn _vocabulary(&self) -> Option<std::collections::HashMap<String, usize>> {
+                None
+            }
+
+            /// Bytes held by the index, under vectorium's `SpaceUsage` accounting.
+            #[getter]
+            fn _space_usage_bytes(&self) -> usize {
+                vectorium::SpaceUsage::space_usage_bytes(&*self.inverted_index)
+            }
+
 
             pub fn get_doc_ids_in_postings(&self, list_id: usize) -> PyResult<Vec<usize>> {
                 Ok(self.inverted_index.get_doc_ids_in_postings(list_id))
@@ -883,7 +1024,7 @@ macro_rules! impl_seismic_index_raw {
                     InvertedIndexBase::load_index(&index_path)
                         .map_err(|e| PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("Failed to load index: {:?}", e)))?;
 
-                Ok($rust_name { inverted_index })
+                Ok($rust_name { inverted_index: std::sync::Arc::new(inverted_index) })
             }
 
             /// Save the raw SeismicIndex to disk in binary format.
@@ -927,9 +1068,11 @@ macro_rules! impl_seismic_index_raw {
             ///     >>> index.build_knn(10)
             #[pyo3(signature = (nknn))]
             #[pyo3(text_signature = "(self, nknn)")]
-            pub fn build_knn(&mut self, nknn: usize) {
-                let knn = Knn::new(&self.inverted_index, nknn);
-                self.inverted_index.add_knn(knn);
+            pub fn build_knn(&mut self, nknn: usize) -> PyResult<()> {
+                let index = exclusive(&mut self.inverted_index)?;
+                let knn = Knn::new(index, nknn);
+                index.add_knn(knn);
+                Ok(())
             }
 
             /// Save the KNN graph associated with the raw index to disk.
@@ -980,9 +1123,10 @@ macro_rules! impl_seismic_index_raw {
             ///     >>> index.load_knn("my_index.knn", nknn=5)
             #[pyo3(signature = (knn_path, nknn=None))]
             #[pyo3(text_signature = "(self, knn_path, nknn=None)")]
-            pub fn load_knn(&mut self, knn_path: &str, nknn: Option<usize>) {
-                let knn = Knn::new_from_serialized(knn_path, nknn);
-                self.inverted_index.add_knn(knn);
+            pub fn load_knn(&mut self, knn_path: &str, nknn: Option<usize>) -> PyResult<()> {
+                let index = exclusive(&mut self.inverted_index)?;
+                index.add_knn(Knn::new_from_serialized(knn_path, nknn));
+                Ok(())
             }
 
             /// Build a raw SeismicIndex from a dataset in the Seismic inner format.
@@ -1002,6 +1146,7 @@ macro_rules! impl_seismic_index_raw {
             ///     nknn (int, optional): Number of KNN neighbors to compute or load (default: 0).
             ///     knn_path (str, optional): Path to a precomputed KNN file.
             ///     batched_indexing (int, optional): Optional batch size for indexing to reduce memory usage.
+            ///     num_threads (int, optional): Number of threads for parallel indexing (default: 0 = use Rayon default).
             ///
             /// Returns:
             ///     SeismicIndexRaw: A newly constructed raw index.
@@ -1020,10 +1165,11 @@ macro_rules! impl_seismic_index_raw {
                 doc_cut=15,
                 nknn=0,
                 knn_path=None,
-                batched_indexing=None
+                batched_indexing=None,
+                num_threads=0
             ))]
             #[pyo3(
-                text_signature = "(input_file, n_postings=3500, centroid_fraction=0.1, min_cluster_size=2, summary_energy=0.4, max_fraction=1.5, doc_cut=15, nknn=0, knn_path=None, batched_indexing=None)"
+                text_signature = "(input_file, n_postings=3500, centroid_fraction=0.1, min_cluster_size=2, summary_energy=0.4, max_fraction=1.5, doc_cut=15, nknn=0, knn_path=None, batched_indexing=None, num_threads=0)"
             )]
             pub fn build(
                 input_file: &str,
@@ -1037,33 +1183,46 @@ macro_rules! impl_seismic_index_raw {
                 nknn: usize,
                 knn_path: Option<String>,
                 batched_indexing: Option<usize>,
+                num_threads: usize,
             ) -> PyResult<$rust_name> {
                 let _ = batched_indexing;
-                let dataset = vectorium::read_seismic_format::<$Key, f32, DotProduct>(input_file)
-                    .unwrap();
-                let dataset = quantize_f32_dataset_to_f16(dataset);
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(num_threads)
+                    .build()
+                    .map_err(|e| PyValueError::new_err(format!("cannot build a {num_threads}-thread pool: {e}")))?;
+                // Every parallel step of the build runs on this pool.
+                pool.install(|| {
+                    let dataset = vectorium::read_seismic_format::<$Key, f32, DotProduct>(input_file)
+                        .map_err(|e| {
+                            PyErr::new::<pyo3::exceptions::PyIOError, _>(format!(
+                                "Failed to build index from file: {}. Error: {}",
+                                input_file, e
+                            ))
+                        })?;
+                    let dataset = quantize_f32_dataset_to_f16(dataset);
 
-                let knn_config = KnnConfiguration::new(nknn, knn_path);
+                    let knn_config = KnnConfiguration::new(nknn, knn_path);
 
-                let config = Configuration::default()
-                    .pruning_strategy(PruningStrategy::GlobalThreshold {
-                        n_postings,
-                        max_fraction,
-                    })
-                    .blocking_strategy(BlockingStrategy::RandomKmeans {
-                        centroid_fraction,
-                        min_cluster_size,
-                        clustering_algorithm: ClusteringAlgorithm::RandomKmeansInvertedIndexApprox {
-                            doc_cut,
-                        },
-                    })
-                    .summarization_strategy(SummarizationStrategy::EnergyPreserving { summary_energy })
-                    .knn(knn_config);
-                println!("\nBuilding the index...");
-                println!("{:?}", config);
+                    let config = Configuration::default()
+                        .pruning_strategy(PruningStrategy::GlobalThreshold {
+                            n_postings,
+                            max_fraction,
+                        })
+                        .blocking_strategy(BlockingStrategy::RandomKmeans {
+                            centroid_fraction,
+                            min_cluster_size,
+                            clustering_algorithm: ClusteringAlgorithm::RandomKmeansInvertedIndexApprox {
+                                doc_cut,
+                            },
+                        })
+                        .summarization_strategy(SummarizationStrategy::EnergyPreserving { summary_energy })
+                        .knn(knn_config);
+                    println!("\nBuilding the index...");
+                    println!("{:?}", config);
 
-                let inverted_index = InvertedIndexBase::build(dataset, config);
-                Ok($rust_name { inverted_index })
+                    let inverted_index = InvertedIndexBase::build(dataset, config);
+                    Ok($rust_name { inverted_index: std::sync::Arc::new(inverted_index) })
+                })
             }
 
             /// Perform a nearest neighbor search on a single sparse query.
@@ -1172,38 +1331,49 @@ macro_rules! impl_seismic_index_raw {
                 n_knn: usize,
                 sorted: bool,
                 num_threads: usize,
-            ) -> Vec<Vec<(f32, usize)>> {
-                rayon::ThreadPoolBuilder::new()
+            ) -> PyResult<Vec<Vec<(f32, usize)>>> {
+                let pool = rayon::ThreadPoolBuilder::new()
                     .num_threads(num_threads)
                     .build()
-                    .unwrap();
+                    .map_err(|e| PyValueError::new_err(format!("cannot build a {num_threads}-thread pool: {e}")))?;
+                // Every parallel step of the search runs on this pool.
+                pool.install(|| {
+                    let queries =
+                        vectorium::read_seismic_format::<$Key, f32, DotProduct>(query_path)
+                            .map_err(|e| {
+                                PyErr::new::<pyo3::exceptions::PyIOError, _>(format!(
+                                    "Failed to read queries from file: {}. Error: {}",
+                                    query_path, e
+                                ))
+                            })?;
 
-                let queries =
-                    vectorium::read_seismic_format::<$Key, f32, DotProduct>(query_path).unwrap();
-
-                queries
-                    .par_iter()
-                    .map(|query| {
-                        self.inverted_index
-                            .search(
-                                query.clone(),
-                                k,
-                                query_cut,
-                                heap_factor,
-                                n_knn,
-                                sorted,
-                            )
-                            .into_iter()
-                            .map(|result| (result.distance.distance(), result.vector as usize))
-                            .collect()
-                    })
-                    .collect::<Vec<_>>()
+                    Ok(queries
+                        .par_iter()
+                        .map(|query| {
+                            self.inverted_index
+                                .search(
+                                    query.clone(),
+                                    k,
+                                    query_cut,
+                                    heap_factor,
+                                    n_knn,
+                                    sorted,
+                                )
+                                .into_iter()
+                                .map(|result| (result.distance.distance(), result.vector as usize))
+                                .collect()
+                        })
+                        .collect::<Vec<_>>())
+                })
             }
 
 
         }
     };
 }
+
+mod unified;
+pub use unified::load;
 
 #[macro_use]
 mod dataset; // -> import macro from pylib/dataset.rs
